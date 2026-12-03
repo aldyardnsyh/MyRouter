@@ -551,6 +551,30 @@ func (g *Gateway) execute(ctx context.Context, prep *PreparedRequest) (*Outcome,
 				}
 				latency := time.Since(start)
 
+				// An upstream HTTP 200 whose message carries no content is not an
+				// answer. Reasoning models can end their turn inside the
+				// reasoning block, so the client would see an empty turn and
+				// the agent would keep retrying without progress. When another
+				// target is available in the chain, treat this as a failed
+				// attempt so the route advances to the next model. The last
+				// target keeps its current behavior (return what upstream
+				// gave us).
+				if perr == nil && idx+1 < len(targets) {
+					if res.Stream != nil {
+						peeked, ok, perr2 := awaitFirstContent(attemptCtx, res.Stream, streamIdleTimeout())
+						switch {
+						case perr2 != nil:
+							perr = perr2
+						case !ok:
+							perr = &provider.Error{Category: provider.CatEmptyResponse, Message: "upstream returned an empty stream"}
+						default:
+							res.Stream = peeked
+						}
+					} else if isEmptyResponse(res.Resp) {
+						perr = &provider.Error{Category: provider.CatEmptyResponse, Message: "upstream returned an empty response"}
+					}
+				}
+
 				if perr == nil {
 					out.Trace = append(out.Trace, model.TraceStep{
 						Attempt: attempt, Target: mdl.ModelID, Provider: prov.Name, Outcome: "success",
@@ -789,7 +813,7 @@ func minTime(a, b time.Time) time.Time {
 
 func fallbackSet(csv string) map[string]bool {
 	if strings.TrimSpace(csv) == "" {
-		csv = "rate_limit,timeout,upstream_5xx,network,billing"
+		csv = "rate_limit,timeout,upstream_5xx,network,billing,empty_response"
 	}
 	out := map[string]bool{}
 	for _, p := range store.SplitCSV(csv) {

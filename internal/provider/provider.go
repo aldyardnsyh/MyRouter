@@ -34,6 +34,13 @@ const (
 	CatAuth ErrorCategory = "auth"
 	// CatNotFound: unknown model on upstream — NOT eligible.
 	CatNotFound ErrorCategory = "not_found"
+	// CatEmptyResponse: upstream answered HTTP 200 but the message carried no
+	// content and no tool calls. Reasoning models can end their turn inside
+	// the reasoning block, which leaves the client with an empty turn - the
+	// agent harness reads that as "no progress" and spins. It is fallback
+	// eligible, but it is a quality problem rather than an outage, so it does
+	// not open a breaker cooldown for the model.
+	CatEmptyResponse ErrorCategory = "empty_response"
 	// CatUnknown: anything else.
 	CatUnknown ErrorCategory = "unknown"
 )
@@ -41,7 +48,7 @@ const (
 // FallbackEligible reports whether an error category should trigger fallback.
 func FallbackEligible(c ErrorCategory) bool {
 	switch c {
-	case CatRateLimit, CatTimeout, CatUpstream5xx, CatNetwork, CatBilling:
+	case CatRateLimit, CatTimeout, CatUpstream5xx, CatNetwork, CatBilling, CatEmptyResponse:
 		return true
 	}
 	return false
