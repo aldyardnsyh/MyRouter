@@ -206,7 +206,13 @@ func (g *Gateway) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	// Provider-level Guard: re-check with every target provider so a provider
 	// quota cannot be exceeded via fallback.
-	release := g.guard.Acquire(prep.GuardRequest(primaryProv))
+	release, acquired := g.guard.Acquire(r.Context(), prep.GuardRequest(primaryProv))
+	if !acquired {
+		g.logActivity(requestID, started, r, auth, route, primaryProv, nil, "blocked", http.StatusTooManyRequests, 0, 0, 0,
+			"concurrency", "", "concurrency limit reached (queue timeout)", nil)
+		WriteOpenAIError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "concurrency_limit", "concurrency limit reached; retry shortly", 2)
+		return
+	}
 	defer release()
 
 	// Live telemetry for the dashboard routing map.

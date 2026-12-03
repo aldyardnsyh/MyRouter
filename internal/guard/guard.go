@@ -251,24 +251,10 @@ func (e *Engine) checkPolicy(ctx context.Context, req *Request, p *model.Policy,
 		}
 	}
 
-	// Concurrent requests. The gateway pairs this with Acquire/Release; when the
-	// caller does not manage concurrency (e.g. a dry-run check) the slot is
-	// released immediately.
-	if p.MaxConcurrent > 0 {
-		e.mu.Lock()
-		ck := metricKey(p.ID, scope.Type, scope.ID, "conc")
-		if e.cons[ck] >= p.MaxConcurrent {
-			e.mu.Unlock()
-			return e.exceeded(p, scope, req, fmt.Sprintf("concurrency limit reached: %d in flight on %s", p.MaxConcurrent, scope.Label), 1), false
-		}
-		e.cons[ck]++
-		e.mu.Unlock()
-		if ctx == nil || ctx.Value(contextMarker{}) == nil {
-			e.mu.Lock()
-			e.cons[ck]--
-			e.mu.Unlock()
-		}
-	}
+	// Concurrency is enforced atomically by Acquire around provider execution.
+	// Check must not reserve a slot here: the previous transient increment was
+	// racy (two callers could both pass it) and let concurrent bursts overflow
+	// the upstream account cap.
 
 	// Daily / monthly quotas.
 	if p.DailyTokens > 0 {
@@ -417,34 +403,66 @@ func (e *Engine) withinIPLimit(policyID, apiKeyID, ip string, max int, now time.
 	return true
 }
 
-// Acquire increments concurrency counters for a request and returns a release
-// function. Called by the gateway around provider execution.
-func (e *Engine) Acquire(req *Request) func() {
+// Acquire atomically reserves a concurrency slot on every policy scope that
+// caps concurrency. It blocks (up to the largest configured queue_max_s) while
+// slots are full and performs an all-or-nothing reservation under the mutex, so
+// a concurrent burst can never exceed MaxConcurrent. Returns (release, true) on
+// success and (no-op, false) when the queue deadline or ctx expires.
+func (e *Engine) Acquire(ctx context.Context, req *Request) (func(), bool) {
 	scopes := e.scopesFor(req)
-	keys := make([]string, 0, len(scopes))
+	type slot struct {
+		key string
+		max int
+	}
+	var slots []slot
+	var queueMax time.Duration
 	for _, s := range scopes {
 		p, err := e.db.PolicyForScope(s.Type, s.ID)
 		if err != nil || p == nil || p.MaxConcurrent <= 0 {
 			continue
 		}
-		keys = append(keys, metricKey(p.ID, s.Type, s.ID, "conc"))
+		slots = append(slots, slot{metricKey(p.ID, s.Type, s.ID, "conc"), p.MaxConcurrent})
+		if q := time.Duration(p.QueueMaxS) * time.Second; q > queueMax {
+			queueMax = q
+		}
 	}
-	if len(keys) == 0 {
-		return func() {}
+	if len(slots) == 0 {
+		return func() {}, true
 	}
-	e.mu.Lock()
-	for _, k := range keys {
-		e.cons[k]++
-	}
-	e.mu.Unlock()
-	return func() {
+	deadline := time.Now().Add(queueMax)
+	for {
 		e.mu.Lock()
-		for _, k := range keys {
-			if e.cons[k] > 0 {
-				e.cons[k]--
+		free := true
+		for _, sl := range slots {
+			if e.cons[sl.key] >= sl.max {
+				free = false
+				break
 			}
 		}
+		if free {
+			for _, sl := range slots {
+				e.cons[sl.key]++
+			}
+			e.mu.Unlock()
+			return func() {
+				e.mu.Lock()
+				for _, sl := range slots {
+					if e.cons[sl.key] > 0 {
+						e.cons[sl.key]--
+					}
+				}
+				e.mu.Unlock()
+			}, true
+		}
 		e.mu.Unlock()
+		if queueMax <= 0 || time.Now().After(deadline) {
+			return func() {}, false
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-ctx.Done():
+			return func() {}, false
+		}
 	}
 }
 

@@ -175,7 +175,11 @@ func (g *Gateway) Playground(ctx context.Context, req PlaygroundRequest) (*Playg
 	if early != nil {
 		return early, nil
 	}
-	release := g.guard.Acquire(prep.GuardRequest(g.primaryOf(route)))
+	release, acquired := g.guard.Acquire(ctx, prep.GuardRequest(g.primaryOf(route)))
+	if !acquired {
+		return &PlaygroundResult{Route: route.Alias, RequestID: prep.RequestID, Status: "error",
+			Error: "concurrency limit reached; retry shortly", Trace: []model.TraceStep{}}, nil
+	}
 	defer release()
 
 	out, execErr := g.execute(ctx, prep)
@@ -204,7 +208,10 @@ func (g *Gateway) PlaygroundStream(ctx context.Context, req PlaygroundRequest, e
 		}
 		return nil
 	}
-	release := g.guard.Acquire(prep.GuardRequest(g.primaryOf(route)))
+	release, acquired := g.guard.Acquire(ctx, prep.GuardRequest(g.primaryOf(route)))
+	if !acquired {
+		return emit(PlaygroundEvent{Type: "error", Error: "concurrency limit reached; retry shortly"})
+	}
 	defer release()
 
 	out, execErr := g.execute(ctx, prep)
